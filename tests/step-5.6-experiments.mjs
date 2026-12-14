@@ -1,12 +1,24 @@
-// Step 5.6 "Break it on purpose" - local version (no Docker: stop/start the product-service process)
-// usage (from the lab root, with nothing else on ports 3001-3003/8080): node tests/step-5.6-experiments.mjs
-import { spawn } from 'node:child_process';
+// Step 5.6 "Break it on purpose"
+// Local mode (default): starts the 4 services as Node processes and kills/restarts product-service.
+//   usage (from the lab root, nothing else on ports 3001-3003/8080): node tests/step-5.6-experiments.mjs
+// Docker mode: uses the running Compose stack (docker compose up -d first) and
+//   docker compose stop/start product-service, docker compose exec cart-service wget ... as in the lab sheet.
+//   usage (from the lab root): node tests/step-5.6-experiments.mjs --docker
+import { spawn, execFile } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
-const root = process.argv[2] || process.cwd();
-const outFile = process.argv[3] || path.join(root, 'docs', 'step-5.6-results.md');
+const args = process.argv.slice(2);
+const DOCKER = args.includes('--docker');
+const pos = args.filter((a) => !a.startsWith('--'));
+const root = pos[0] || process.cwd();
+const outFile = pos[1] || path.join(root, 'docs', DOCKER ? 'step-5.6-results-docker.md' : 'step-5.6-results.md');
 const GW = 'http://localhost:8080';
+// async on purpose: a blocking execFileSync (docker compose stop takes several seconds) freezes the event loop,
+// so fetch cannot drop the keep-alive socket the gateway closed after 5 s idle, reuses it and gets ECONNRESET
+const execFileP = promisify(execFile);
+const compose = async (...a) => (await execFileP('docker', ['compose', ...a], { cwd: root, encoding: 'utf8' })).stdout;
 const procs = {};
 const logs = {};
 const out = [];
@@ -15,6 +27,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const short = (d) => JSON.stringify(d);
 
 function start(name) {
+  if (DOCKER) return compose('start', name);
   logs[name] = logs[name] || [];
   const p = spawn(process.execPath, ['src/index.js'], { cwd: path.join(root, name), stdio: ['ignore', 'pipe', 'pipe'] });
   p.stdout.on('data', (b) => logs[name].push(b.toString()));
@@ -22,7 +35,23 @@ function start(name) {
   procs[name] = p;
 }
 function stop(name) {
+  if (DOCKER) return compose('stop', name);
   return new Promise((r) => { procs[name].once('exit', r); procs[name].kill(); });
+}
+// Is Product Service answering /health? Docker: ask from inside the network (its port is not published).
+async function productUp() {
+  if (!DOCKER) {
+    try { return (await fetch('http://localhost:3001/health', { signal: AbortSignal.timeout(1000) })).ok; } catch { return false; }
+  }
+  try { await compose('exec', '-T', 'gateway', 'wget', '-qO-', '-T', '2', 'http://product-service:3001/health'); return true; } catch { return false; }
+}
+async function waitProduct(want, timeoutMs = 90000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    if ((await productUp()) === (want === 'up')) return;
+    await sleep(500);
+  }
+  throw new Error(`timeout waiting for product-service ${want}`);
 }
 async function waitUntil(url, want, timeoutMs = 60000) {
   const t0 = Date.now();
@@ -46,12 +75,16 @@ async function call(method, p, { token, body, headers = {}, base = GW } = {}) {
 }
 const row = (label, r) => md(`| ${label} | ${r.status} | ${r.ms} ms | \`${short(r.data)}\` |`);
 const tableHead = () => { md('| Request | HTTP | Time | Body |'); md('|---|---|---|---|'); };
-const cartCircuit = async () => (await call('GET', '/health', { base: 'http://localhost:3002' })).data.productCircuit;
+const cartHealthCmd = DOCKER ? 'docker compose exec cart-service wget -qO- localhost:3002/health' : 'GET localhost:3002/health';
+const cartHealth = async () => (DOCKER
+  ? JSON.parse(await compose('exec', '-T', 'cart-service', 'wget', '-qO-', 'localhost:3002/health'))
+  : (await call('GET', '/health', { base: 'http://localhost:3002' })).data);
+const cartCircuit = async () => (await cartHealth()).productCircuit;
 const stockOf = async (id) => (await call('GET', `/api/products/${id}`)).data.stock;
 
 const PID = 1, QTY = 2;
 try {
-  for (const s of ['product-service', 'cart-service', 'order-service', 'gateway']) start(s);
+  if (!DOCKER) for (const s of ['product-service', 'cart-service', 'order-service', 'gateway']) start(s);
   await waitUntil(`${GW}/health`, 'up');
 
   const alice = (await call('POST', '/auth/login', { body: { username: 'alice', password: 'alice123' } })).data.accessToken;
@@ -60,13 +93,15 @@ try {
 
   md('# Step 5.6 · Break it on purpose — results');
   md();
-  md(`Run on ${new Date().toISOString()} · local processes (no Docker): "stop product-service" = kill its Node process.`);
+  md(DOCKER
+    ? `Run on ${new Date().toISOString()} · Docker Compose stack: \`docker compose stop|start product-service\`, circuit read with \`${cartHealthCmd}\`.`
+    : `Run on ${new Date().toISOString()} · local processes (no Docker): "stop product-service" = kill its Node process.`);
   md(`Setup: alice's cart holds product ${PID} × ${QTY}. Gateway = ${GW}.`);
 
   // ---- 1
-  md(); md('## 1. Stop Product Service, call /health, /api/cart, /api/orders'); md();
+  md(); md(`## 1. ${DOCKER ? '`docker compose stop product-service`' : 'Stop Product Service'}, call /health, /api/cart, /api/orders`); md();
   await stop('product-service');
-  await waitUntil('http://localhost:3001/health', 'down');
+  await waitProduct('down');
   tableHead();
   row('GET /health', await call('GET', '/health'));
   row('GET /api/cart', await call('GET', '/api/cart', { token: alice }));
@@ -77,15 +112,14 @@ try {
   md(); md('## 2. Call GET /api/cart 3 more times, then check the circuit'); md();
   tableHead();
   for (let i = 1; i <= 3; i++) row(`GET /api/cart #${i}`, await call('GET', '/api/cart', { token: alice }));
-  const h2 = await call('GET', '/health', { base: 'http://localhost:3002' });
-  md(); md(`\`GET localhost:3002/health\` → \`${short(h2.data)}\``);
+  md(); md(`\`${cartHealthCmd}\` → \`${short(await cartHealth())}\``);
   const fast = await call('GET', '/api/cart', { token: alice });
   md(); md(`Next GET /api/cart while OPEN → HTTP ${fast.status} in **${fast.ms} ms** · \`${short(fast.data)}\``);
 
   // ---- 3
-  md(); md('## 3. Start Product Service, wait 10 s, call again'); md();
-  start('product-service');
-  await waitUntil('http://localhost:3001/health', 'up');
+  md(); md(`## 3. ${DOCKER ? '`docker compose start product-service`' : 'Start Product Service'}, wait 10 s, call again`); md();
+  await start('product-service');
+  await waitProduct('up');
   md(`Circuit right after Product Service is back (before 10 s): **${await cartCircuit()}**`);
   await sleep(10000);
   const back = await call('GET', '/api/cart', { token: alice });
@@ -124,5 +158,6 @@ try {
   process.exitCode = 1;
 } finally {
   writeFileSync(outFile, out.join('\n') + '\n');
+  if (DOCKER) { try { await compose('start', 'product-service'); } catch {} } // leave the stack as we found it
   for (const p of Object.values(procs)) if (p.exitCode === null) p.kill();
 }

@@ -31,9 +31,12 @@ Stack: Node.js 20+, Express 4, `mysql2/promise`, MySQL 8, JWT, Docker Compose.
 
 | Check | Result |
 |---|---|
-| `node tests/e2e.mjs` (services run locally, MySQL 8.0) | **26 passed, 0 failed** |
-| Step 5.6 "break it on purpose" experiments (local) | all 5 behave as expected — see [docs/step-5.6-results.md](docs/step-5.6-results.md) |
-| `docker compose up -d --build` | not run yet: the development machine cannot enable the Windows hypervisor that Docker needs |
+| `docker compose up -d --build` | all 5 containers `healthy` — see [docs/docker-test-results.md](docs/docker-test-results.md) |
+| `node tests/e2e.mjs` against Docker Compose (MySQL 8.4) | **26 passed, 0 failed** |
+| `node tests/e2e.mjs` with the services run locally (MySQL 8.0) | **26 passed, 0 failed** |
+| Step 5.6 experiments, Docker (`docker compose stop/start product-service`) | 2–5 as expected; 1 gives `504` at first because DNS for a stopped container takes 5 s here — see [docs/step-5.6-results-docker.md](docs/step-5.6-results-docker.md) and the explanation in [docs/docker-test-results.md](docs/docker-test-results.md) |
+| Step 5.6 experiments, local processes | all 5 behave as expected — see [docs/step-5.6-results.md](docs/step-5.6-results.md) |
+| Checkpoints not in e2e (unpublished ports, 11 logins → 429, expired token, MySQL down → 503) | all pass in Docker — see [docs/docker-test-results.md](docs/docker-test-results.md) |
 
 ---
 
@@ -188,14 +191,22 @@ that arrive at the same moment. Stock reserve/release are idempotent per order (
 ## Tests
 
 ```bash
-node tests/e2e.mjs                    # 26 checks through the gateway (GATEWAY_URL overrides the default)
-node tests/step-5.6-experiments.mjs   # Step 5.6 experiments, local mode only
+node tests/e2e.mjs                             # 26 checks through the gateway (GATEWAY_URL overrides the default)
+node tests/step-5.6-experiments.mjs --docker   # Step 5.6 experiments on the running Compose stack
+node tests/step-5.6-experiments.mjs            # Step 5.6 experiments, local processes
 ```
 
-`tests/step-5.6-experiments.mjs` starts the four services itself, so nothing else may be using ports
-3001–3003 or 8080. It stops and restarts Product Service to exercise the circuit breaker, the Saga
-compensation and the Idempotency-Key, and writes the results to
-[docs/step-5.6-results.md](docs/step-5.6-results.md).
+`tests/step-5.6-experiments.mjs` stops and restarts Product Service to exercise the circuit breaker, the Saga
+compensation and the Idempotency-Key.
+
+- `--docker` uses the stack started with `docker compose up -d` (`docker compose stop|start product-service`,
+  `docker compose exec cart-service wget -qO- localhost:3002/health`) and writes
+  [docs/step-5.6-results-docker.md](docs/step-5.6-results-docker.md).
+- Without `--docker` it starts the four services itself, so nothing else may be using ports 3001–3003 or
+  8080, and writes [docs/step-5.6-results.md](docs/step-5.6-results.md).
+
+The gateway keeps its rate-limit counters in memory: after 11 wrong logins, or right after another full test
+run, wait a minute (or `docker compose restart gateway`) before running e2e again.
 
 ## Configuration
 
@@ -226,7 +237,10 @@ microservices-lab/
 ├── order-service/           # :3003  orders, Saga, Idempotency-Key, cancel
 ├── tests/e2e.mjs            # 26 automated checks
 ├── tests/step-5.6-experiments.mjs
-└── docs/step-5.6-results.md
+└── docs/
+    ├── docker-test-results.md        # Compose run: e2e, Step 5.6 notes, extra checkpoints
+    ├── step-5.6-results-docker.md
+    └── step-5.6-results.md           # local-process run
 ```
 
 ## Troubleshooting
